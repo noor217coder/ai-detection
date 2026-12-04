@@ -17,3 +17,4 @@ flask>=2.3.0
 # Utilities
 tqdm>=4.66.0
 
+opencv-python-headless
