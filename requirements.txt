@@ -1,20 +1,24 @@
+
 # Core deep learning
 torch>=2.0.0
 torchvision>=0.15.0
 
-# YOLOv8 (pose estimation)
+# YOLOv8 pose estimation
 ultralytics>=8.3.0
 
 # Computer vision
 opencv-python-headless>=4.8.0
 
 # Numerical computing
-numpy>=1.24.0
+numpy>=1.26.0,<2.0
 
-# Web alert dashboard
+# Web dashboard
+streamlit
 flask>=2.3.0
 
 # Utilities
 tqdm>=4.66.0
+Pillow
 
+# Real-time video processing
 streamlit-webrtc
