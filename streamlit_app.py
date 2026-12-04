@@ -1,4 +1,3 @@
-
 from streamlit_webrtc import (
     webrtc_streamer,
     WebRtcMode,
@@ -861,4 +860,4 @@ else:
                     cap.release()
 
                 if temp_path and os.path.exists(temp_path):
-                    os.remove(temp_path)
+                     os.remove(temp_path)
