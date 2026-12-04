@@ -22,3 +22,4 @@ Pillow
 
 # Real-time video processing
 streamlit-webrtc
+av

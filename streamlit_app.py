@@ -1,13 +1,22 @@
 
+from streamlit_webrtc import (
+    webrtc_streamer,
+    WebRtcMode,
+    RTCConfiguration,
+    VideoProcessorBase
+)
 
 import streamlit as st
+import av
 import cv2
 import torch
 import numpy as np
 import tempfile
 import os
 import time
+import threading
 
+from threading import Lock
 from collections import deque
 from ultralytics import YOLO
 
@@ -119,13 +128,6 @@ section[data-testid="stSidebar"] * {
     font-weight: 700;
 }
 
-.info-card {
-    background: #17243d;
-    border: 1px solid #304362;
-    padding: 18px;
-    border-radius: 12px;
-}
-
 div.stButton > button {
     background: linear-gradient(90deg, #6366f1, #8b5cf6);
     color: white;
@@ -185,7 +187,179 @@ def load_models():
 
     lstm_model.eval()
 
-    return pose_model, lstm_model
+    inference_lock = Lock()
+
+    return pose_model, lstm_model, inference_lock
+
+
+# ==========================================
+# WEBRTC WEBCAM PROCESSOR
+# ==========================================
+
+class FallDetectionProcessor(VideoProcessorBase):
+
+    def __init__(
+        self,
+        pose_model,
+        lstm_model,
+        inference_lock,
+        max_duration
+    ):
+
+        self.pose_model = pose_model
+        self.lstm_model = lstm_model
+        self.inference_lock = inference_lock
+
+        self.max_duration = max_duration
+
+        self.sequence = deque(maxlen=SEQUENCE_LEN)
+
+        self.fall_count = 0
+        self.normal_count = 0
+        self.total_frames = 0
+
+        self.last_label = "Waiting for person"
+        self.confidence = 0.0
+
+        self.start_time = time.time()
+
+        self.lock = Lock()
+
+    def recv(self, frame):
+
+        img = frame.to_ndarray(format="bgr24")
+
+        with self.lock:
+
+            elapsed = time.time() - self.start_time
+
+            if elapsed >= self.max_duration:
+
+                cv2.putText(
+                    img,
+                    "MAXIMUM DURATION REACHED",
+                    (20, 40),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.8,
+                    (0, 0, 255),
+                    2
+                )
+
+                return av.VideoFrame.from_ndarray(
+                    img,
+                    format="bgr24"
+                )
+
+            self.total_frames += 1
+
+            with self.inference_lock:
+
+                results = self.pose_model(
+                    img,
+                    verbose=False
+                )
+
+                if (
+                    results[0].keypoints is not None
+                    and len(results[0].keypoints) > 0
+                ):
+
+                    kpts = results[0].keypoints.data.cpu().numpy()[0]
+
+                    features = extract_pose_features(kpts)
+
+                    self.sequence.append(features)
+
+                    img = results[0].plot()
+
+                    if len(self.sequence) == SEQUENCE_LEN:
+
+                        x = torch.tensor(
+                            np.array(self.sequence),
+                            dtype=torch.float32
+                        ).unsqueeze(0).to(DEVICE)
+
+                        with torch.no_grad():
+
+                            output = self.lstm_model(x)
+
+                            probabilities = torch.softmax(
+                                output,
+                                dim=1
+                            )
+
+                            prediction = int(
+                                torch.argmax(
+                                    probabilities,
+                                    dim=1
+                                ).item()
+                            )
+
+                        self.confidence = float(
+                            probabilities[0, prediction].item()
+                        )
+
+                        if prediction == 1:
+
+                            self.last_label = "Fall Detected"
+                            self.fall_count += 1
+
+                        else:
+
+                            self.last_label = "Normal Activity"
+                            self.normal_count += 1
+
+                    else:
+
+                        self.last_label = (
+                            f"Collecting sequence: "
+                            f"{len(self.sequence)}/{SEQUENCE_LEN}"
+                        )
+
+                else:
+
+                    self.sequence.clear()
+
+                    self.last_label = "No Person Detected"
+                    self.confidence = 0.0
+
+            # Draw prediction on frame
+
+            if self.last_label == "Fall Detected":
+
+                color = (0, 0, 255)
+
+            else:
+
+                color = (0, 255, 0)
+
+            cv2.putText(
+                img,
+                self.last_label,
+                (20, 40),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.8,
+                color,
+                2
+            )
+
+        return av.VideoFrame.from_ndarray(
+            img,
+            format="bgr24"
+        )
+
+    def get_stats(self):
+
+        with self.lock:
+
+            return {
+                "label": self.last_label,
+                "confidence": self.confidence,
+                "total": self.total_frames,
+                "falls": self.fall_count,
+                "normal": self.normal_count,
+                "elapsed": time.time() - self.start_time
+            }
 
 
 # ==========================================
@@ -228,9 +402,7 @@ with st.sidebar:
 
     st.markdown("### 🖥️ System Information")
 
-    st.write(
-        f"**Processing Device:** {DEVICE.upper()}"
-    )
+    st.write(f"**Processing Device:** {DEVICE.upper()}")
 
     st.write("**Pose Model:** YOLOv8s-Pose")
 
@@ -248,7 +420,9 @@ with st.sidebar:
 # ==========================================
 
 st.markdown(
-    '<div class="main-title">🚨 AI-Based Fall Detection System</div>',
+    '<div class="main-title">'
+    '🚨 AI-Based Fall Detection System'
+    '</div>',
     unsafe_allow_html=True
 )
 
@@ -268,7 +442,7 @@ try:
 
     with st.spinner("Loading AI models..."):
 
-        pose_model, lstm_model = load_models()
+        pose_model, lstm_model, inference_lock = load_models()
 
     st.success("✓ YOLO and LSTM models loaded successfully!")
 
@@ -317,319 +491,374 @@ with col3:
 # ==========================================
 
 st.markdown(
-    '<div class="section-title">📹 Live Detection Monitor</div>',
+    '<div class="section-title">'
+    '📹 Live Detection Monitor'
+    '</div>',
     unsafe_allow_html=True
 )
 
-video_col, status_col = st.columns([2.2, 1])
 
+# ==========================================
+# WEBCAM MODE
+# ==========================================
 
-with video_col:
+if source == "Webcam":
 
-    st.markdown("#### Camera / Video Feed")
+    st.markdown("#### Camera Feed")
 
-    frame_area = st.empty()
+    st.info(
+        "Press START below and allow camera access in your browser."
+    )
 
+    ctx = webrtc_streamer(
+        key="fall-detection-webcam",
+        mode=WebRtcMode.SENDRECV,
 
-with status_col:
+        rtc_configuration=RTCConfiguration({
+            "iceServers": [
+                {
+                    "urls": [
+                        "stun:stun.l.google.com:19302"
+                    ]
+                }
+            ]
+        }),
 
-    st.markdown("#### Detection Status")
+        video_processor_factory=lambda: FallDetectionProcessor(
+            pose_model,
+            lstm_model,
+            inference_lock,
+            max_duration
+        ),
 
-    status_area = st.empty()
+        media_stream_constraints={
+            "video": True,
+            "audio": False
+        },
 
-    confidence_area = st.empty()
+        async_processing=True
+    )
 
-    st.markdown("#### 📊 Detection Statistics")
+    # ======================================
+    # LIVE WEBCAM DASHBOARD
+    # ======================================
 
-    total_area = st.empty()
-    fall_area = st.empty()
-    normal_area = st.empty()
+    @st.fragment(run_every=1)
+    def update_webcam_dashboard():
+
+        processor = ctx.video_processor
+
+        if processor is not None:
+
+            stats = processor.get_stats()
+
+            st.markdown("#### Detection Status")
+
+            if stats["label"] == "Fall Detected":
+
+                st.markdown("""
+                <div class="fall-card">
+                    🚨 FALL DETECTED
+                    <br><br>
+                    Immediate attention required!
+                </div>
+                """, unsafe_allow_html=True)
+
+            elif stats["label"] == "Normal Activity":
+
+                st.markdown("""
+                <div class="normal-card">
+                    ✓ NORMAL ACTIVITY
+                    <br><br>
+                    No fall detected
+                </div>
+                """, unsafe_allow_html=True)
+
+            else:
+
+                st.info(stats["label"])
+
+            st.metric(
+                "Prediction Confidence",
+                f"{stats['confidence']:.2%}"
+            )
+
+            st.progress(stats["confidence"])
+
+            st.markdown("#### 📊 Detection Statistics")
+
+            a, b, c = st.columns(3)
+
+            a.metric(
+                "Frames Processed",
+                stats["total"]
+            )
+
+            b.metric(
+                "Fall Predictions",
+                stats["falls"]
+            )
+
+            c.metric(
+                "Normal Predictions",
+                stats["normal"]
+            )
+
+            if stats["elapsed"] >= max_duration:
+
+                st.warning(
+                    "Maximum detection duration reached. "
+                    "Stop and restart the camera to begin again."
+                )
+
+        else:
+
+            st.info("Waiting for webcam to start...")
+
+    update_webcam_dashboard()
 
 
 # ==========================================
-# START DETECTION
+# UPLOAD VIDEO MODE
 # ==========================================
 
-start = st.button(
-    "🚀 START FALL DETECTION",
-    use_container_width=True
-)
+else:
 
+    st.markdown("#### Uploaded Video Detection")
 
-if start:
+    if uploaded_file is None:
 
-    if source == "Upload Video" and uploaded_file is None:
-
-        st.warning("Please upload a video first.")
-
-        st.stop()
-
-    temp_path = None
-
-    # --------------------------------------
-    # OPEN VIDEO SOURCE
-    # --------------------------------------
-
-    if source == "Webcam":
-
-        cap = cv2.VideoCapture(0)
+        st.info("Please upload a video from the sidebar.")
 
     else:
 
-        suffix = os.path.splitext(uploaded_file.name)[1]
+        st.success(f"Video selected: {uploaded_file.name}")
 
-        with tempfile.NamedTemporaryFile(
-            delete=False,
-            suffix=suffix
-        ) as temp:
+        start = st.button(
+            "🚀 START FALL DETECTION",
+            use_container_width=True
+        )
 
-            temp.write(uploaded_file.read())
-            temp_path = temp.name
+        if start:
 
-        cap = cv2.VideoCapture(temp_path)
+            suffix = os.path.splitext(uploaded_file.name)[1]
 
-    if not cap.isOpened():
+            temp_path = None
+            cap = None
 
-        st.error("Cannot open webcam or video.")
+            sequence = deque(maxlen=SEQUENCE_LEN)
 
-        if temp_path and os.path.exists(temp_path):
-            os.remove(temp_path)
+            fall_count = 0
+            normal_count = 0
+            total_frames = 0
 
-        st.stop()
+            start_time = time.time()
 
-    # --------------------------------------
-    # INITIALIZE VARIABLES
-    # --------------------------------------
+            try:
 
-    sequence = deque(maxlen=SEQUENCE_LEN)
+                with tempfile.NamedTemporaryFile(
+                    delete=False,
+                    suffix=suffix
+                ) as temp:
 
-    fall_count = 0
-    normal_count = 0
-    total_frames = 0
+                    temp.write(uploaded_file.getvalue())
+                    temp_path = temp.name
 
-    last_label = "Waiting for person"
+                cap = cv2.VideoCapture(temp_path)
 
-    start_time = time.time()
+                if not cap.isOpened():
 
-    # --------------------------------------
-    # PROCESS VIDEO
-    # --------------------------------------
+                    st.error("Cannot open uploaded video.")
+                    st.stop()
 
-    try:
+                video_col, status_col = st.columns([2.2, 1])
 
-        while cap.isOpened():
+                with video_col:
 
-            ret, frame = cap.read()
+                    frame_area = st.empty()
 
-            if not ret:
-                break
+                with status_col:
 
-            total_frames += 1
+                    status_area = st.empty()
+                    confidence_area = st.empty()
 
-            elapsed = time.time() - start_time
+                    st.markdown("#### 📊 Detection Statistics")
 
-            if elapsed >= max_duration:
-                break
+                    total_area = st.empty()
+                    fall_area = st.empty()
+                    normal_area = st.empty()
 
-            results = pose_model(
-                frame,
-                verbose=False
-            )
+                while cap.isOpened():
 
-            if (
-                results[0].keypoints is not None
-                and len(results[0].keypoints) > 0
-            ):
+                    ret, frame = cap.read()
 
-                kpts = results[0].keypoints.data.cpu().numpy()[0]
+                    if not ret:
+                        break
 
-                features = extract_pose_features(kpts)
+                    elapsed = time.time() - start_time
 
-                sequence.append(features)
+                    if elapsed >= max_duration:
+                        break
 
-                # --------------------------
-                # LSTM PREDICTION
-                # --------------------------
+                    total_frames += 1
 
-                if len(sequence) == SEQUENCE_LEN:
+                    with inference_lock:
 
-                    x = torch.tensor(
-                        np.array(sequence),
-                        dtype=torch.float32
-                    ).unsqueeze(0).to(DEVICE)
-
-                    with torch.no_grad():
-
-                        output = lstm_model(x)
-
-                        probabilities = torch.softmax(
-                            output,
-                            dim=1
+                        results = pose_model(
+                            frame,
+                            verbose=False
                         )
 
-                        prediction = int(
-                            torch.argmax(
-                                probabilities,
-                                dim=1
-                            ).item()
-                        )
+                        if (
+                            results[0].keypoints is not None
+                            and len(results[0].keypoints) > 0
+                        ):
 
-                    confidence = float(
-                        probabilities[0, prediction]
+                            kpts = (
+                                results[0]
+                                .keypoints.data.cpu().numpy()[0]
+                            )
+
+                            features = extract_pose_features(kpts)
+
+                            sequence.append(features)
+
+                            frame = results[0].plot()
+
+                            if len(sequence) == SEQUENCE_LEN:
+
+                                x = torch.tensor(
+                                    np.array(sequence),
+                                    dtype=torch.float32
+                                ).unsqueeze(0).to(DEVICE)
+
+                                with torch.no_grad():
+
+                                    output = lstm_model(x)
+
+                                    probabilities = torch.softmax(
+                                        output,
+                                        dim=1
+                                    )
+
+                                    prediction = int(
+                                        torch.argmax(
+                                            probabilities,
+                                            dim=1
+                                        ).item()
+                                    )
+
+                                confidence = float(
+                                    probabilities[0, prediction].item()
+                                )
+
+                                if prediction == 1:
+
+                                    fall_count += 1
+
+                                    status_area.markdown("""
+                                    <div class="fall-card">
+                                        🚨 FALL DETECTED
+                                        <br><br>
+                                        Immediate attention required!
+                                    </div>
+                                    """, unsafe_allow_html=True)
+
+                                else:
+
+                                    normal_count += 1
+
+                                    status_area.markdown("""
+                                    <div class="normal-card">
+                                        ✓ NORMAL ACTIVITY
+                                        <br><br>
+                                        No fall detected
+                                    </div>
+                                    """, unsafe_allow_html=True)
+
+                                confidence_area.metric(
+                                    "Prediction Confidence",
+                                    f"{confidence:.2%}"
+                                )
+
+                                confidence_area.progress(confidence)
+
+                            else:
+
+                                status_area.info(
+                                    f"Collecting sequence: "
+                                    f"{len(sequence)}/{SEQUENCE_LEN}"
+                                )
+
+                        else:
+
+                            sequence.clear()
+
+                            status_area.warning(
+                                "No person detected in the video."
+                            )
+
+                    frame_rgb = cv2.cvtColor(
+                        frame,
+                        cv2.COLOR_BGR2RGB
                     )
 
-                    if prediction == 1:
-
-                        last_label = "Fall Detected"
-                        fall_count += 1
-
-                    else:
-
-                        last_label = "Normal Activity"
-                        normal_count += 1
-
-                    # --------------------------
-                    # UPDATE STATUS
-                    # --------------------------
-
-                    if prediction == 1:
-
-                        status_area.markdown("""
-                        <div class="fall-card">
-                            🚨 FALL DETECTED
-                            <br><br>
-                            Immediate attention required!
-                        </div>
-                        """, unsafe_allow_html=True)
-
-                    else:
-
-                        status_area.markdown("""
-                        <div class="normal-card">
-                            ✓ NORMAL ACTIVITY
-                            <br><br>
-                            No fall detected
-                        </div>
-                        """, unsafe_allow_html=True)
-
-                    confidence_area.metric(
-                        "Prediction Confidence",
-                        f"{confidence:.2%}"
+                    frame_area.image(
+                        frame_rgb,
+                        channels="RGB",
+                        use_container_width=True
                     )
 
-                    confidence_area.progress(
-                        confidence
+                    total_area.metric(
+                        "Frames Processed",
+                        total_frames
+                    )
+
+                    fall_area.metric(
+                        "Fall Predictions",
+                        fall_count
+                    )
+
+                    normal_area.metric(
+                        "Normal Predictions",
+                        normal_count
+                    )
+
+                st.divider()
+
+                st.success("✓ Detection process completed!")
+
+                st.markdown("### 📋 Final Detection Summary")
+
+                a, b, c = st.columns(3)
+
+                a.metric("Total Frames", total_frames)
+
+                b.metric("Fall Predictions", fall_count)
+
+                c.metric("Normal Predictions", normal_count)
+
+                if fall_count > 0:
+
+                    st.error(
+                        "🚨 Fall predictions were recorded. "
+                        "Please review the video."
                     )
 
                 else:
 
-                    status_area.info(
-                        f"Collecting pose sequence: "
-                        f"{len(sequence)}/{SEQUENCE_LEN}"
+                    st.success(
+                        "No fall predictions were recorded."
                     )
 
-                # Display YOLO annotated frame
+            except Exception as e:
 
-                frame = results[0].plot()
+                st.error(f"Detection Error: {e}")
 
-            else:
+            finally:
 
-                sequence.clear()
+                if cap is not None:
+                    cap.release()
 
-                last_label = "No Person Detected"
-
-                status_area.warning(
-                    "No person detected in the video."
-                )
-
-            # ------------------------------
-            # DISPLAY VIDEO
-            # ------------------------------
-
-            frame_rgb = cv2.cvtColor(
-                frame,
-                cv2.COLOR_BGR2RGB
-            )
-
-            frame_area.image(
-                frame_rgb,
-                channels="RGB",
-                use_container_width=True
-            )
-
-            # ------------------------------
-            # UPDATE STATISTICS
-            # ------------------------------
-
-            total_area.metric(
-                "Frames Processed",
-                total_frames
-            )
-
-            fall_area.metric(
-                "Fall Predictions",
-                fall_count
-            )
-
-            normal_area.metric(
-                "Normal Predictions",
-                normal_count
-            )
-
-    except Exception as e:
-
-        st.error(f"Detection Error: {e}")
-
-    finally:
-
-        cap.release()
-
-        if temp_path and os.path.exists(temp_path):
-            os.remove(temp_path)
-
-    # ======================================
-    # FINISHED
-    # ======================================
-
-    st.divider()
-
-    st.success("✓ Detection process completed!")
-
-    st.markdown("### 📋 Final Detection Summary")
-
-    a, b, c = st.columns(3)
-
-    a.metric("Total Frames", total_frames)
-
-    b.metric("Fall Predictions", fall_count)
-
-    c.metric("Normal Predictions", normal_count)
-
-    if fall_count > 0:
-
-        st.error(
-            "🚨 Fall predictions were recorded. "
-            "Please review the video."
-        )
-
-    else:
-
-        st.success(
-            "No fall predictions were recorded."
-        )
-
-else:
-
-    frame_area.info(
-        "👆 Select your video source and press START FALL DETECTION."
-    )
-
-    status_area.info(
-        "Waiting for detection to start..."
-    )
-
-    total_area.metric("Frames Processed", 0)
-
-    fall_area.metric("Fall Predictions", 0)
-
-    normal_area.metric("Normal Predictions", 0)
+                if temp_path and os.path.exists(temp_path):
+                    os.remove(temp_path)
